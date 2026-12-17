@@ -163,6 +163,59 @@ def ask_llm(vendor: str, case: str, memories):
     return resp.choices[0].message.content
 
 
+MISSION = (
+    "You are a senior third-party risk analyst assistant. You track each vendor's security "
+    "assessments, audit findings, remediation promises, payment and bank-detail behavior, and "
+    "the analyst's past decisions. Prioritize repeated failures, broken promises, and patterns "
+    "that resemble past rejected cases. Always cite specific history and give a risk level of "
+    "Low, Medium, High or Critical."
+)
+
+DIRECTIVES = [
+    ("Verify bank changes", "Never recommend approving a vendor bank detail change without independent phone verification using previously known contact details."),
+    ("Cite history", "Always reference specific past findings or decisions for the vendor when they exist. If none exist, say history is limited."),
+    ("Escalate repeat failures", "If a vendor has missed a remediation deadline more than once, recommend escalation instead of another extension."),
+]
+
+
+def configure_bank():
+    msgs = []
+    try:
+        hs.update_bank_config(
+            BANK,
+            reflect_mission=MISSION,
+            disposition_skepticism=4,
+            disposition_literalism=3,
+            disposition_empathy=2,
+        )
+        msgs.append("Mission and disposition set.")
+    except Exception as e:
+        msgs.append(f"Mission/disposition not set: {e}")
+    for name, content in DIRECTIVES:
+        try:
+            hs.create_directive(bank_id=BANK, name=name, content=content)
+            msgs.append(f"Directive added: {name}")
+        except Exception as e:
+            msgs.append(f"Directive '{name}' not added: {e}")
+    return msgs
+
+
+def reflect_assess(vendor: str, case: str):
+    query = (
+        f"Vendor: {vendor}. New case: {case}\n"
+        "Assess this case using the vendor's history. Reply with:\n"
+        "1. Risk level: Low, Medium, High or Critical\n"
+        "2. Key reasons (2-4 bullets citing specific history)\n"
+        "3. Recommended actions (2-4 bullets)"
+    )
+    resp = hs.reflect(bank_id=BANK, query=query, budget="mid", include_facts=True)
+    mems = []
+    based_on = getattr(resp, "based_on", None)
+    if based_on is not None and getattr(based_on, "memories", None):
+        mems = [m.text for m in based_on.memories]
+    return resp.text, mems
+
+
 # ---------------------------------------------------------------
 # Sidebar
 # ---------------------------------------------------------------
@@ -171,16 +224,19 @@ with st.sidebar:
     use_memory = st.toggle("Use Hindsight memory", value=True)
     st.caption("Turn this off to see the generic agent. Turn it on to see the agent with memory.")
     st.divider()
-    st.subheader("Step 1: load vendor history")
-    st.caption("Run this once. It stores the seed history of 6 vendors in Hindsight.")
-    if st.button("Load seed memory"):
-        with st.spinner("Storing vendor history in Hindsight..."):
-            try:
-                for vendor, events in SEED.items():
-                    hs.retain(bank_id=BANK, content=f"Vendor: {vendor}\n" + "\n".join(events))
-                st.success("Seed memory stored. Wait about 20 seconds before the first review.")
-            except Exception as e:
-                st.error(f"Could not store memory: {e}")
+    with st.expander("⚙️ Setup", expanded=False):
+        if st.button("Load vendor history", use_container_width=True):
+            with st.spinner("Storing vendor history in Hindsight..."):
+                try:
+                    for vendor, events in SEED.items():
+                        hs.retain(bank_id=BANK, content=f"Vendor: {vendor}\n" + "\n".join(events))
+                    st.success("Seed memory stored. Wait about 20 seconds before the first review.")
+                except Exception as e:
+                    st.error(f"Could not store memory: {e}")
+        if st.button("Configure agent", use_container_width=True):
+            with st.spinner("Configuring bank..."):
+                for line in configure_bank():
+                    st.write("• " + line)
 
 # ---------------------------------------------------------------
 # Main page
@@ -211,15 +267,29 @@ with col1:
 
 if run:
     try:
-        memories = recall_memories(vendor, case) if use_memory else []
+        engine = "none"
+        memories = []
         with st.spinner("Analyzing..."):
-            answer = ask_llm(vendor, case, memories)
+            if use_memory:
+                try:
+                    answer, memories = reflect_assess(vendor, case)
+                    engine = "reflect"
+                    if not memories:
+                        memories = recall_memories(vendor, case)
+                except Exception as e:
+                    st.warning(f"Reflect failed ({e}). Falling back to recall + Groq.")
+                    memories = recall_memories(vendor, case)
+                    answer = ask_llm(vendor, case, memories)
+                    engine = "recall"
+            else:
+                answer = ask_llm(vendor, case, [])
         st.session_state["last"] = {
             "vendor": vendor,
             "case": case,
             "answer": answer,
             "memories": memories,
             "used_memory": use_memory,
+            "engine": engine,
         }
     except Exception as e:
         st.error(f"Something went wrong: {e}")
@@ -233,7 +303,8 @@ with col2:
             level = risk_level(last["answer"])
             badge_text = f"● {level.upper()} RISK" if level else "● RISK LEVEL"
             if last["used_memory"]:
-                tag = f"🧠 Memory ON · {len(last['memories'])} memories recalled"
+                how = "Hindsight reflect" if last.get("engine") == "reflect" else "recall + Groq"
+                tag = f"🧠 Memory ON · {how} · {len(last['memories'])} memories used"
             else:
                 tag = "Memory OFF · generic answer"
             st.markdown(
@@ -284,3 +355,24 @@ if last:
                 st.success(f"Decision saved to memory: {verdict}. Review the same vendor again in a few seconds to see it used.")
             except Exception as e:
                 st.error(f"Could not save decision: {e}")
+
+
+st.divider()
+st.subheader("🔭 What Hindsight has learned about this vendor")
+st.caption("Observations are beliefs Hindsight consolidates from many facts. They update as you add decisions.")
+if st.button("Show learned observations"):
+    try:
+        res = hs.recall(
+            bank_id=BANK,
+            query=f"patterns and beliefs about {vendor}",
+            types=["observation"],
+        )
+        obs = [r.text for r in res.results]
+        if obs:
+            for o in obs[:6]:
+                safe = html.escape(o).replace("\n", "<br>")
+                st.markdown(f'<div class="mem">{safe}</div>', unsafe_allow_html=True)
+        else:
+            st.info("No observations yet. Hindsight builds them in the background after memories are stored. Try again in a minute.")
+    except Exception as e:
+        st.error(f"Could not load observations: {e}")
