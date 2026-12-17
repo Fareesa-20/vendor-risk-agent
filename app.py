@@ -8,9 +8,11 @@ from dotenv import load_dotenv
 from groq import Groq
 from hindsight_client import Hindsight
 
+from seed_data import SCENARIOS, VENDORS
+
 load_dotenv()
 
-BANK = "vendor-risk-agent"
+BANK = "vendor-risk-agent-v2"
 MODEL = "openai/gpt-oss-120b"
 
 st.set_page_config(page_title="Vendor Risk Memory Agent", page_icon="🛡️", layout="wide")
@@ -72,47 +74,23 @@ div.stButton > button[kind="primary"] {
 )
 
 
+def dedupe(texts):
+    """Hide repeated facts (Hindsight can return the same fact from overlapping chunks)."""
+    seen, out = set(), []
+    for t in texts:
+        key = re.sub(r"\W+", " ", t.split("|")[0].lower()).strip()
+        if key and key not in seen:
+            seen.add(key)
+            out.append(t)
+    return out
+
+
 def risk_level(text: str):
     m = re.search(r"risk level[^A-Za-z]*(low|medium|high|critical)", text, re.I)
     return m.group(1).lower() if m else None
 
-# ---------------------------------------------------------------
-# Synthetic vendor history (this is what the agent will "remember")
-# ---------------------------------------------------------------
-SEED = {
-    "Acme Cloud": [
-        "2026-03-31: Acme Cloud missed its MFA remediation deadline after a critical audit finding.",
-        "2026-06-12: Acme Cloud was granted a second extension and promised MFA enforcement by September. It was not delivered.",
-        "2026-07-20: Acme Cloud SOC 2 Type II report showed 2 exceptions in quarterly access reviews.",
-        "2026-08-18: Acme Cloud changed its bank details once. Analyst verified by phone call and approved.",
-    ],
-    "Northwind Payroll Services": [
-        "2026-02-10: Northwind Payroll Services has a clean SOC 2 Type II report and a current ISO 27001 certificate.",
-        "2026-09-01: Northwind Payroll Services invoices about $12,000 monthly on net-30 terms. Analyst approved every invoice so far with no discrepancies.",
-    ],
-    "Globex Logistics": [
-        "2026-05-04: Globex Logistics has an open critical finding on subcontractor oversight, still not remediated.",
-        "2026-10-09: Globex Logistics received a bank detail change request from a lookalike email domain (globex-logistics.co). Analyst REJECTED it as suspected vendor impersonation.",
-    ],
-    "Initech Analytics": [
-        "2026-04-15: Initech Analytics penetration test found 3 high findings. All were fixed, but 6 weeks late.",
-        "2026-09-28: Initech Analytics invoices spike near quarter end. A $40,000 invoice was approved after verification with the vendor contact.",
-    ],
-    "Umbrella Data Labs": [
-        "2026-07-02: Umbrella Data Labs has no SOC 2 report. Its security questionnaire answers were inconsistent between two submissions.",
-        "2026-11-14: Umbrella Data Labs went through an ownership change and has not notified us of updated contacts.",
-    ],
-    "Stark Facilities": [
-        "2026-03-03: Stark Facilities provides physical facilities services only, with no access to systems or data. Low inherent risk.",
-        "2026-07-22: Stark Facilities submitted a duplicate invoice, which was flagged and refunded.",
-    ],
-}
-
-SCENARIOS = {
-    "Bank detail change + urgent invoice": "Vendor emailed to change its bank account details and asks for urgent payment of a $48,000 invoice this week.",
-    "Annual security reassessment": "It is time for the annual security reassessment. The vendor submitted a new questionnaire.",
-    "Unusual invoice amount": "Vendor submitted an invoice for $95,000, which is much larger than usual.",
-}
+SEED = {v["name"]: v["events"] for v in VENDORS}
+CATEGORY = {v["name"]: v["category"] for v in VENDORS}
 
 # ---------------------------------------------------------------
 # Setup
@@ -138,7 +116,7 @@ hs, groq_client = get_clients()
 
 def recall_memories(vendor: str, case: str):
     res = hs.recall(bank_id=BANK, query=f"{vendor}: {case}")
-    return [r.text for r in res.results][:8]
+    return dedupe([r.text for r in res.results])[:8]
 
 
 def ask_llm(vendor: str, case: str, memories):
@@ -213,7 +191,7 @@ def reflect_assess(vendor: str, case: str):
     based_on = getattr(resp, "based_on", None)
     if based_on is not None and getattr(based_on, "memories", None):
         mems = [m.text for m in based_on.memories]
-    return resp.text, mems
+    return resp.text, dedupe(mems)
 
 
 # ---------------------------------------------------------------
@@ -226,17 +204,27 @@ with st.sidebar:
     st.divider()
     with st.expander("⚙️ Setup", expanded=False):
         if st.button("Load vendor history", use_container_width=True):
-            with st.spinner("Storing vendor history in Hindsight..."):
-                try:
-                    for vendor, events in SEED.items():
-                        hs.retain(bank_id=BANK, content=f"Vendor: {vendor}\n" + "\n".join(events))
-                    st.success("Seed memory stored. Wait about 20 seconds before the first review.")
-                except Exception as e:
-                    st.error(f"Could not store memory: {e}")
+            bar = st.progress(0.0, text="Storing vendor history...")
+            try:
+                items = list(SEED.items())
+                for i, (name, events) in enumerate(items):
+                    hs.retain(bank_id=BANK, content=f"Vendor: {name}\n" + "\n".join(events))
+                    bar.progress((i + 1) / len(items), text=f"Stored {i + 1} of {len(items)} vendors")
+                st.success("Vendor history stored. Wait about a minute before the first review.")
+            except Exception as e:
+                st.error(f"Could not store memory: {e}")
         if st.button("Configure agent", use_container_width=True):
             with st.spinner("Configuring bank..."):
                 for line in configure_bank():
                     st.write("• " + line)
+    with st.expander("🎬 Demo script", expanded=False):
+        st.markdown(
+            "1. Pick **Vandelay Import Export** with the bank change case. Memory **off**, then Review.\n"
+            "2. Turn memory **on**, then Review. Note the cited phishing history.\n"
+            "3. Click **Reject** with a short reason. Wait about 30 seconds.\n"
+            "4. Review again, then open **Show learned observations**.\n"
+            "5. Try **Hooli Payments** or **Cyberdyne Robotics Support** to show repeated-failure patterns."
+        )
 
 # ---------------------------------------------------------------
 # Main page
@@ -261,6 +249,7 @@ with col1:
     with st.container(border=True):
         st.subheader("📋 New case")
         vendor = st.selectbox("Vendor", list(SEED.keys()))
+        st.caption(f"Category: {CATEGORY[vendor]}")
         scenario = st.selectbox("Example case", list(SCENARIOS.keys()))
         case = st.text_area("New case to review", value=SCENARIOS[scenario], height=110)
         run = st.button("Review this case", type="primary")
@@ -367,7 +356,7 @@ if st.button("Show learned observations"):
             query=f"patterns and beliefs about {vendor}",
             types=["observation"],
         )
-        obs = [r.text for r in res.results]
+        obs = dedupe([r.text for r in res.results])
         if obs:
             for o in obs[:6]:
                 safe = html.escape(o).replace("\n", "<br>")
