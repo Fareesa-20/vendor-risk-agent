@@ -217,13 +217,6 @@ with st.sidebar:
             with st.spinner("Configuring bank..."):
                 for line in configure_bank():
                     st.write("• " + line)
-    with st.expander("🎬 Demo script", expanded=False):
-        st.markdown(
-            "1. Pick **Vandelay Import Export** with the bank change case. Memory **off**, then Review.\n"
-            "2. Turn memory **on**, then Review. Note the cited phishing history.\n"
-            "3. Click **Reject** with a short reason. Wait about 30 seconds.\n"
-            "4. Review again, then open **Show learned observations**.\n"
-            "5. Try **Hooli Payments** or **Cyberdyne Robotics Support** to show repeated-failure patterns."
         )
 
 # ---------------------------------------------------------------
