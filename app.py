@@ -217,7 +217,6 @@ with st.sidebar:
             with st.spinner("Configuring bank..."):
                 for line in configure_bank():
                     st.write("• " + line)
-        )
 
 # ---------------------------------------------------------------
 # Main page
